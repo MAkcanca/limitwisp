@@ -15,6 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -184,6 +185,16 @@ pub fn run(app_state: App, options: Options) -> i32 {
 
         redraw(true);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Out-of-context: delivered through this thread's message loop. The hook lives as long as the process.
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
         SetTimer(hwnd, TIMER_REFRESH, (refresh_minutes * 60_000) as u32, None);
         refresh(hwnd);
 
@@ -313,6 +324,20 @@ fn start_fade(hwnd: HWND, active: bool) {
 }
 
 // ---- Placement ---------------------------------------------------------------------------------------
+
+/// Windows can push a topmost window under normal ones (fullscreen apps, show desktop) while leaving
+/// `WS_EX_TOPMOST` set, and a never-activating window never gets raised again on its own. So re-assert
+/// it; the tooltip goes last so it stays above the overlay.
+fn raise() {
+    let Some((hwnd, tooltip)) = ui(|u| (u.hwnd, u.tooltip)) else { return };
+    for w in [hwnd, tooltip] {
+        unsafe { SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+}
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    raise();
+}
 
 fn scale_of(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 }
@@ -615,6 +640,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     TIMER_TICK => {
                         KillTimer(hwnd, TIMER_TICK);
+                        raise(); // catches demotions with no foreground change (e.g. leaving fullscreen)
                         redraw(false);
                     }
                     TIMER_REFRESH => refresh(hwnd),
