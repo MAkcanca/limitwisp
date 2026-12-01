@@ -1,6 +1,6 @@
-//! Claude subscription limits from `/api/oauth/usage`, using the login Claude Code stored:
-//! `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`) on Windows/Linux, the Keychain on macOS.
-//! Without one, Claude Desktop's login on Windows. The limits are per account, so either shows both apps' use.
+//! Claude subscription limits from `/api/oauth/usage`. Logins are tried in order until one works: Claude
+//! Code's (the Keychain on macOS, then `~/.claude/.credentials.json` or `$CLAUDE_CONFIG_DIR`), then Claude
+//! Desktop's on Windows. The limits are per account, so any of them shows use from every Claude app.
 
 use super::{FetchError, Metric, Provider, Snapshot, plan_label};
 use crate::{http, util};
@@ -13,20 +13,37 @@ const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const SCOPES: &str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const SIGN_IN: &str = "run claude to sign in";
 const EXPIRED: &str = "login expired, run claude";
+const DESKTOP_EXPIRED: &str = "login expired, open Claude";
 
 pub struct Claude;
 
+/// Where a login lives. Only a credentials file is written back to: the Keychain and Claude Desktop are
+/// read-only, as each app refreshes its own login when used. Sources missing on this OS read as None.
 enum Source {
-    /// A credentials file we may write a refreshed token back to.
+    Keychain,
     File(PathBuf),
-    /// Read-only: the macOS Keychain or Claude Desktop; each app refreshes its own login when used.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-    ReadOnly,
+    Desktop,
 }
 
-struct Login {
-    oauth: Value,
-    source: Source,
+impl Source {
+    fn all() -> [Source; 3] {
+        [Source::Keychain, Source::File(credentials_path()), Source::Desktop]
+    }
+
+    fn read(&self) -> Option<Value> {
+        match self {
+            Source::File(path) => util::read_json(path)?.get("claudeAiOauth").cloned(),
+            #[cfg(target_os = "macos")]
+            Source::Keychain => keychain_oauth(),
+            #[cfg(windows)]
+            Source::Desktop => desktop::oauth(),
+            _ => None,
+        }
+    }
+
+    fn expired(&self) -> FetchError {
+        FetchError::new(if matches!(self, Source::Desktop) { DESKTOP_EXPIRED } else { EXPIRED })
+    }
 }
 
 impl Provider for Claude {
@@ -35,30 +52,47 @@ impl Provider for Claude {
     }
 
     fn signed_in(&self) -> bool {
-        load().is_some_and(|l| l.oauth.get("accessToken").is_some())
+        Source::all().iter().any(|s| s.read().is_some_and(|o| o.get("accessToken").is_some()))
     }
 
     fn fetch(&self) -> Result<Snapshot, FetchError> {
-        let login = load().ok_or_else(|| FetchError::new(SIGN_IN))?;
-        let mut token = login.oauth["accessToken"].as_str().ok_or_else(|| FetchError::new(SIGN_IN))?.to_owned();
-
-        // Refresh only an already-expired token: Claude Code refreshes its own login while in use, and
-        // refreshing early would race it for the rotating refresh token.
-        if util::number(login.oauth.get("expiresAt")).is_some_and(|ms| (ms / 1000.0) as i64 <= util::now_unix()) {
-            token = refresh(&login)?;
+        let mut result = Err(FetchError::new(SIGN_IN));
+        for source in Source::all() {
+            let Some(oauth) = source.read() else { continue };
+            result = fetch_with(&source, oauth);
+            // A dead login (say, Claude Code's, left unused past its refresh token) mustn't hide a working one.
+            if !matches!(&result, Err(e) if [SIGN_IN, EXPIRED, DESKTOP_EXPIRED].contains(&e.message.as_str())) {
+                break;
+            }
         }
-        let mut response = get_usage(&token)?;
-        if response.auth_failed() {
-            token = refresh(&load().unwrap_or(login))?;
-            response = get_usage(&token)?;
-        }
-        let body = response.json()?;
-        let oauth = load().map(|l| l.oauth).unwrap_or_default();
-        Ok(Snapshot {
-            metrics: parse_usage(&body),
-            plan: plan_label(oauth["subscriptionType"].as_str(), oauth["rateLimitTier"].as_str()),
-        })
+        result
     }
+}
+
+fn fetch_with(source: &Source, oauth: Value) -> Result<Snapshot, FetchError> {
+    let mut token = oauth["accessToken"].as_str().ok_or_else(|| FetchError::new(SIGN_IN))?.to_owned();
+
+    // Refresh only an already-expired token: Claude Code refreshes its own login while in use, and
+    // refreshing early would race it for the rotating refresh token.
+    if past(oauth.get("expiresAt")) {
+        token = refresh(source, &oauth)?;
+    }
+    let mut response = get_usage(&token)?;
+    if response.auth_failed() {
+        token = refresh(source, &source.read().unwrap_or(oauth))?;
+        response = get_usage(&token)?;
+    }
+    let body = response.json()?;
+    let oauth = source.read().unwrap_or_default();
+    Ok(Snapshot {
+        metrics: parse_usage(&body),
+        plan: plan_label(oauth["subscriptionType"].as_str(), oauth["rateLimitTier"].as_str()),
+    })
+}
+
+/// Whether a millisecond timestamp (`expiresAt`; 0 means "expired early" in Claude Desktop) has passed.
+fn past(ms: Option<&Value>) -> bool {
+    util::number(ms).is_some_and(|ms| (ms / 1000.0) as i64 <= util::now_unix())
 }
 
 fn get_usage(token: &str) -> Result<http::Response, FetchError> {
@@ -93,10 +127,14 @@ fn parse_usage(body: &Value) -> Vec<Metric> {
 }
 
 /// Exchanges the refresh token and writes the rotated login back so Claude Code keeps working.
-fn refresh(login: &Login) -> Result<String, FetchError> {
-    let Source::File(path) = &login.source else { return Err(FetchError::new(EXPIRED)) };
+fn refresh(source: &Source, oauth: &Value) -> Result<String, FetchError> {
+    let Source::File(path) = source else { return Err(source.expired()) };
     let refresh_token =
-        login.oauth["refreshToken"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| FetchError::new(SIGN_IN))?;
+        oauth["refreshToken"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| FetchError::new(SIGN_IN))?;
+    // Refresh tokens expire too (after about ten days unused): don't ask the server again each time.
+    if past(oauth.get("refreshTokenExpiresAt")) {
+        return Err(FetchError::new(EXPIRED));
+    }
     let body = json!({ "grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": CLIENT_ID, "scope": SCOPES });
     let response = http::post_json(REFRESH_URL, &[], &body)?;
     if !response.ok() {
@@ -128,22 +166,6 @@ fn credentials_path() -> PathBuf {
     util::env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| util::home_dir().join(".claude")).join(".credentials.json")
 }
 
-fn load() -> Option<Login> {
-    #[cfg(target_os = "macos")]
-    if let Some(oauth) = keychain_oauth() {
-        return Some(Login { oauth, source: Source::ReadOnly });
-    }
-    let path = credentials_path();
-    if let Some(oauth) = util::read_json(&path).and_then(|f| f.get("claudeAiOauth").cloned()) {
-        return Some(Login { oauth, source: Source::File(path) });
-    }
-    #[cfg(windows)]
-    if let Some(oauth) = desktop::oauth() {
-        return Some(Login { oauth, source: Source::ReadOnly });
-    }
-    None
-}
-
 #[cfg(target_os = "macos")]
 fn keychain_oauth() -> Option<Value> {
     let user = std::env::var("USER").ok()?;
@@ -151,8 +173,8 @@ fn keychain_oauth() -> Option<Value> {
     serde_json::from_slice::<Value>(&bytes).ok()?.get("claudeAiOauth").cloned()
 }
 
-/// Claude Desktop keeps an OAuth token for the same client as Claude Code in `config.json`
-/// (`oauth:tokenCache`), encrypted by Electron's safeStorage: "v10" + AES-256-GCM, with the key in
+/// Claude Desktop keeps OAuth tokens for the same client as Claude Code in `config.json`, one per
+/// organization and scope set, encrypted by Electron's safeStorage: "v10" + AES-256-GCM, with the key in
 /// `Local State`, DPAPI-wrapped. Both are built into Windows (crypt32, bcrypt).
 #[cfg(windows)]
 mod desktop {
@@ -164,10 +186,15 @@ mod desktop {
     use windows_sys::Win32::Security::Cryptography::*;
 
     pub fn oauth() -> Option<Value> {
+        // 6.x's folder first: a 1.x one left behind by the upgrade may hold tokens 6.x has since revoked.
         // ponytail: the Store app's package family name is fixed by Anthropic's signing certificate.
-        [("APPDATA", "Claude"), ("LOCALAPPDATA", r"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude")]
-            .into_iter()
-            .find_map(|(var, sub)| read(&util::env_dir(var)?.join(sub)))
+        [
+            ("LOCALAPPDATA", r"Claude-Data\claude_pzs8sxrjxfjjc"),
+            ("LOCALAPPDATA", r"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude"),
+            ("APPDATA", "Claude"),
+        ]
+        .into_iter()
+        .find_map(|(var, sub)| read(&util::env_dir(var)?.join(sub)))
     }
 
     fn read(dir: &Path) -> Option<Value> {
@@ -175,7 +202,10 @@ mod desktop {
         let wrapped = util::base64url_decode(state["os_crypt"]["encrypted_key"].as_str()?)?;
         let key = unprotect(wrapped.strip_prefix(b"DPAPI")?)?;
         let config = util::read_json(&dir.join("config.json"))?;
-        let sealed = util::base64url_decode(config["oauth:tokenCache"].as_str()?)?;
+        // 6.x writes `oauth:tokenCacheV2` (keys gain an `acct:<uuid>|` prefix) beside the 1.x cache it
+        // was seeded from, which it no longer updates.
+        let sealed = config["oauth:tokenCacheV2"].as_str().or(config["oauth:tokenCache"].as_str())?;
+        let sealed = util::base64url_decode(sealed)?;
         let cache: Value = serde_json::from_slice(&aes_gcm_open(&key, sealed.strip_prefix(b"v10")?)?).ok()?;
         // One token per scope set; only those with `user:profile` may read usage.
         let entry = cache

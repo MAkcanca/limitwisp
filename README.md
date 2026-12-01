@@ -49,7 +49,7 @@ claude.ai use alike, whichever app's login it reads.
 
 | Provider | Login read from | Shows |
 |---|---|---|
-| Claude Code / Claude Desktop | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`); the Keychain on macOS; otherwise Claude Desktop's login (Windows) | 5-hour session, weekly, per-model weekly |
+| Claude Code / Claude Desktop | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`); the Keychain on macOS; Claude Desktop's login (Windows) when there's none or it has expired | 5-hour session, weekly, per-model weekly |
 | Codex | `~/.codex/auth.json` (or `$CODEX_HOME`) | whichever windows your plan has (5-hour, weekly) |
 | Cursor | Cursor's `state.vscdb` | monthly plan usage |
 
