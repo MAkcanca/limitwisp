@@ -44,11 +44,12 @@ desktop, which all the common ones are. Needs OpenSSL 3 (`libssl3`), present on 
 ## Providers
 
 Providers you aren't signed in to are hidden. Sign in once with the official tool and LimitWisp picks it up
-on its next refresh.
+on its next refresh. Claude's limits are per account, so the Claude row counts Claude Code, Claude Desktop and
+claude.ai use alike, whichever app's login it reads.
 
 | Provider | Login read from | Shows |
 |---|---|---|
-| Claude Code | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`); the Keychain on macOS | 5-hour session, weekly, per-model weekly |
+| Claude Code / Claude Desktop | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`); the Keychain on macOS; otherwise Claude Desktop's login (Windows) | 5-hour session, weekly, per-model weekly |
 | Codex | `~/.codex/auth.json` (or `$CODEX_HOME`) | whichever windows your plan has (5-hour, weekly) |
 | Cursor | Cursor's `state.vscdb` | monthly plan usage |
 
@@ -59,8 +60,8 @@ on its next refresh.
   network: no telemetry, no update checks.
 - An expired Claude or Codex token is refreshed and written back to the same file, exactly as the CLI would
   do, so the CLI keeps working. This only happens once the token has actually expired (the CLIs refresh
-  their own tokens while you use them), and never if the file changed in the meantime. Cursor's login is
-  only read, never written.
+  their own tokens while you use them), and never if the file changed in the meantime. Cursor's and Claude
+  Desktop's logins are only read, never written.
 - TLS uses your operating system's own stack and certificate store.
 - The usage endpoints are the ones the official tools use. They're not a public API and may change.
 

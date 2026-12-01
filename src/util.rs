@@ -135,7 +135,8 @@ pub fn jwt_expiry(token: &str) -> Option<i64> {
     number(jwt_payload(token)?.get("exp")).map(|e| e as i64)
 }
 
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+/// Base64, either alphabet, padding optional.
+pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for c in input.bytes().filter(|&c| c != b'=') {

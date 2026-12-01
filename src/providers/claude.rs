@@ -1,5 +1,6 @@
-//! Claude Code subscription limits from `/api/oauth/usage`, using the login Claude Code stored:
+//! Claude subscription limits from `/api/oauth/usage`, using the login Claude Code stored:
 //! `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`) on Windows/Linux, the Keychain on macOS.
+//! Without one, Claude Desktop's login on Windows. The limits are per account, so either shows both apps' use.
 
 use super::{FetchError, Metric, Provider, Snapshot, plan_label};
 use crate::{http, util};
@@ -18,9 +19,9 @@ pub struct Claude;
 enum Source {
     /// A credentials file we may write a refreshed token back to.
     File(PathBuf),
-    /// Read-only: Claude Code refreshes its own Keychain entry when used.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Keychain,
+    /// Read-only: the macOS Keychain or Claude Desktop; each app refreshes its own login when used.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    ReadOnly,
 }
 
 struct Login {
@@ -130,11 +131,17 @@ fn credentials_path() -> PathBuf {
 fn load() -> Option<Login> {
     #[cfg(target_os = "macos")]
     if let Some(oauth) = keychain_oauth() {
-        return Some(Login { oauth, source: Source::Keychain });
+        return Some(Login { oauth, source: Source::ReadOnly });
     }
     let path = credentials_path();
-    let oauth = util::read_json(&path)?.get("claudeAiOauth")?.clone();
-    Some(Login { oauth, source: Source::File(path) })
+    if let Some(oauth) = util::read_json(&path).and_then(|f| f.get("claudeAiOauth").cloned()) {
+        return Some(Login { oauth, source: Source::File(path) });
+    }
+    #[cfg(windows)]
+    if let Some(oauth) = desktop::oauth() {
+        return Some(Login { oauth, source: Source::ReadOnly });
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -142,6 +149,104 @@ fn keychain_oauth() -> Option<Value> {
     let user = std::env::var("USER").ok()?;
     let bytes = security_framework::passwords::get_generic_password("Claude Code-credentials", &user).ok()?;
     serde_json::from_slice::<Value>(&bytes).ok()?.get("claudeAiOauth").cloned()
+}
+
+/// Claude Desktop keeps an OAuth token for the same client as Claude Code in `config.json`
+/// (`oauth:tokenCache`), encrypted by Electron's safeStorage: "v10" + AES-256-GCM, with the key in
+/// `Local State`, DPAPI-wrapped. Both are built into Windows (crypt32, bcrypt).
+#[cfg(windows)]
+mod desktop {
+    use crate::util;
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::*;
+
+    pub fn oauth() -> Option<Value> {
+        // ponytail: the Store app's package family name is fixed by Anthropic's signing certificate.
+        [("APPDATA", "Claude"), ("LOCALAPPDATA", r"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude")]
+            .into_iter()
+            .find_map(|(var, sub)| read(&util::env_dir(var)?.join(sub)))
+    }
+
+    fn read(dir: &Path) -> Option<Value> {
+        let state = util::read_json(&dir.join("Local State"))?;
+        let wrapped = util::base64url_decode(state["os_crypt"]["encrypted_key"].as_str()?)?;
+        let key = unprotect(wrapped.strip_prefix(b"DPAPI")?)?;
+        let config = util::read_json(&dir.join("config.json"))?;
+        let sealed = util::base64url_decode(config["oauth:tokenCache"].as_str()?)?;
+        let cache: Value = serde_json::from_slice(&aes_gcm_open(&key, sealed.strip_prefix(b"v10")?)?).ok()?;
+        // One token per scope set; only those with `user:profile` may read usage.
+        let entry = cache
+            .as_object()?
+            .iter()
+            .filter(|(scopes, _)| scopes.contains("user:profile"))
+            .map(|(_, entry)| entry)
+            .max_by_key(|entry| entry["expiresAt"].as_i64())?;
+        Some(json!({ "accessToken": entry["token"].as_str()?, "expiresAt": entry["expiresAt"] }))
+    }
+
+    fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            if CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0
+            {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData.cast());
+            Some(bytes)
+        }
+    }
+
+    /// `nonce (12) | ciphertext | tag (16)`; None if the tag doesn't match.
+    pub(super) fn aes_gcm_open(key: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, rest) = sealed.split_at_checked(12)?;
+        let (ciphertext, tag) = rest.split_at_checked(rest.len().checked_sub(16)?)?;
+        let info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+            cbSize: size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pbNonce: nonce.as_ptr().cast_mut(),
+            cbNonce: nonce.len() as u32,
+            pbTag: tag.as_ptr().cast_mut(),
+            cbTag: tag.len() as u32,
+            ..Default::default()
+        };
+        let mut out = vec![0; ciphertext.len()];
+        let mut written = 0;
+        unsafe {
+            let mut handle = null_mut();
+            if BCryptGenerateSymmetricKey(
+                BCRYPT_AES_GCM_ALG_HANDLE,
+                &mut handle,
+                null_mut(),
+                0,
+                key.as_ptr(),
+                key.len() as u32,
+                0,
+            ) != 0
+            {
+                return None;
+            }
+            let status = BCryptDecrypt(
+                handle,
+                ciphertext.as_ptr(),
+                ciphertext.len() as u32,
+                (&raw const info).cast(),
+                null_mut(),
+                0,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut written,
+                0,
+            );
+            BCryptDestroyKey(handle);
+            out.truncate(written as usize);
+            (status == 0).then_some(out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +272,20 @@ mod tests {
             [("5h", 16.0), ("7d", 29.0), ("Fable", 17.0)]
         );
         assert_eq!(metrics[0].resets_at, Some(1790610600));
+    }
+
+    /// GCM spec test case 14: AES-256, zero key/nonce/plaintext.
+    #[cfg(windows)]
+    #[test]
+    fn opens_aes_gcm() {
+        let hex = |s: &str| {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>()
+        };
+        let mut sealed =
+            [vec![0; 12], hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")].concat();
+        assert_eq!(desktop::aes_gcm_open(&[0; 32], &sealed), Some(vec![0; 16]));
+        *sealed.last_mut().unwrap() ^= 1;
+        assert_eq!(desktop::aes_gcm_open(&[0; 32], &sealed), None);
     }
 
     #[test]
